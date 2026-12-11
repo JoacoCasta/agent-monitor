@@ -289,6 +289,160 @@ def extract_title_from_transcript(transcript_path):
     return ""
 
 
+def _unescape_pbtxt_string(raw):
+    if not isinstance(raw, str) or "\\" not in raw:
+        return raw or ""
+    buf = bytearray()
+    i = 0
+    n = len(raw)
+    simple = {"n": 10, "r": 13, "t": 9, '"': 34, "'": 39, "\\": 92}
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in simple:
+                buf.append(simple[nxt])
+                i += 2
+                continue
+            if "0" <= nxt <= "7":
+                oct_digits = raw[i + 1 : i + 4]
+                m = re.match(r"^[0-7]{1,3}", oct_digits)
+                if m:
+                    buf.append(int(m.group(0), 8) & 0xFF)
+                    i += 1 + len(m.group(0))
+                    continue
+        buf.extend(ch.encode("utf-8", errors="ignore"))
+        i += 1
+    return buf.decode("utf-8", errors="replace")
+
+
+def read_antigravity_annotation_title(conversation_id, payload=None):
+    if (
+        not isinstance(conversation_id, str)
+        or not conversation_id
+        or conversation_id == "default"
+        or "/" in conversation_id
+        or "\\" in conversation_id
+        or ".." in conversation_id
+    ):
+        return ""
+
+    candidates = []
+    if isinstance(payload, dict):
+        for pkey in ("artifactDirectoryPath", "transcriptPath", "transcript_path"):
+            val = payload.get(pkey)
+            if isinstance(val, str) and val.strip():
+                norm = os.path.expanduser(val.strip()).replace("\\", "/")
+                idx = norm.find("/brain/")
+                if idx > 0:
+                    root = norm[:idx]
+                    if root not in candidates:
+                        candidates.append(root)
+
+    env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if env_dir:
+        exp = os.path.expanduser(env_dir)
+        if exp not in candidates:
+            candidates.append(exp)
+
+    for suffix in ("antigravity", "antigravity-cli", "antigravity-ide"):
+        root = os.path.expanduser(os.path.join("~/.gemini", suffix))
+        if root not in candidates:
+            candidates.append(root)
+
+    for root in candidates:
+        pbtxt = os.path.join(root, "annotations", "{}.pbtxt".format(conversation_id))
+        if not os.path.isfile(pbtxt):
+            continue
+        try:
+            with open(pbtxt, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read(4096)
+            m = re.search(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"', content)
+            if m:
+                cleaned = clean_conversation_title(_unescape_pbtxt_string(m.group(1)))
+                if cleaned:
+                    return cleaned
+        except Exception:
+            pass
+    return ""
+
+
+def read_copilot_session_title(session_id):
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or session_id == "default"
+        or "/" in session_id
+        or "\\" in session_id
+        or ".." in session_id
+    ):
+        return ""
+    base = os.environ.get("COPILOT_HOME", "").strip()
+    root = os.path.expanduser(base) if base else os.path.expanduser("~/.copilot")
+    yaml_path = os.path.join(root, "session-state", session_id, "workspace.yaml")
+    if not os.path.isfile(yaml_path):
+        return ""
+    try:
+        with open(yaml_path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read(4096)
+        found = {}
+        for line in content.splitlines():
+            for key in ("name", "title", "summary"):
+                prefix = "{}:".format(key)
+                if line.startswith(prefix):
+                    val = line[len(prefix) :].strip().strip('"').strip("'").strip()
+                    if val and val.lower() != "new session":
+                        cleaned = clean_conversation_title(val)
+                        if cleaned and key not in found:
+                            found[key] = cleaned
+        for key in ("name", "title", "summary"):
+            if key in found:
+                return found[key]
+    except Exception:
+        pass
+    return ""
+
+
+def extract_claude_named_title(transcript_path):
+    if not isinstance(transcript_path, str):
+        return ""
+    path = os.path.expanduser(transcript_path.strip())
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            if size > 65536:
+                f.seek(size - 65536)
+                _ = f.readline()
+            latest = ""
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                obj_type = obj.get("type")
+                cand = ""
+                if obj_type == "custom-title":
+                    cand = obj.get("customTitle") or ""
+                elif obj_type == "agent-name":
+                    cand = obj.get("agentName") or ""
+                elif obj_type == "summary":
+                    cand = obj.get("summary") or ""
+                cleaned = clean_conversation_title(cand)
+                if cleaned:
+                    latest = cleaned
+            return latest
+    except Exception:
+        pass
+    return ""
+
+
 def extract_conversation_title(provider, raw_session_id, payload, existing, now):
     prev_title = str(existing.get("conversationTitle") or "").strip()
     prev_source = str(existing.get("titleSource") or "").strip()
@@ -309,6 +463,21 @@ def extract_conversation_title(provider, raw_session_id, payload, existing, now)
         cleaned = clean_conversation_title(payload.get(key))
         if cleaned:
             return cleaned, "payload", prev_checked
+
+    if provider == "antigravity":
+        ann_title = read_antigravity_annotation_title(raw_session_id, payload)
+        if ann_title:
+            return ann_title, "annotation", prev_checked
+    elif provider == "copilot":
+        cp_title = read_copilot_session_title(raw_session_id)
+        if cp_title:
+            return cp_title, "annotation", prev_checked
+    elif provider == "claude":
+        cc_title = extract_claude_named_title(
+            payload.get("transcript_path") or payload.get("transcriptPath")
+        )
+        if cc_title:
+            return cc_title, "annotation", prev_checked
 
     checked_at = prev_checked
     api_candidate = ("", "")

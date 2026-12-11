@@ -455,6 +455,104 @@ class MacOSMonitorTests(unittest.TestCase):
         self.assertEqual(state["sessions"]["codex:cx-t1"]["conversationTitle"], "Fix macOS menu bar padding")
         self.assertEqual(state["sessions"]["copilot:cp-t1"]["conversationTitle"], "Add unit tests for parser")
 
+    def test_real_conversation_names_override_prompt_fallback(self):
+        # 1. Antigravity: prompt fallback first, then annotations/<id>.pbtxt upgrades it immediately
+        ag_transcript = os.path.join(self.fake_home, ".gemini", "antigravity", "brain", "conv-ann-1", ".system_generated", "logs", "transcript.jsonl")
+        os.makedirs(os.path.dirname(ag_transcript), exist_ok=True)
+        with open(ag_transcript, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Long initial user prompt"}) + "\n")
+
+        r1 = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-ann-1",
+                    "transcriptPath": ag_transcript,
+                    "toolCall": {"name": "read_file", "args": {}},
+                }
+            ),
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+
+        ann_dir = os.path.join(self.fake_home, ".gemini", "antigravity", "annotations")
+        os.makedirs(ann_dir, exist_ok=True)
+        with open(os.path.join(ann_dir, "conv-ann-1.pbtxt"), "w", encoding="utf-8") as f:
+            f.write('title:"Antigravity Agent Mac Widget" last_user_view_time:{seconds:1796998726} pinned:true')
+
+        r2 = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-ann-1",
+                    "transcriptPath": ag_transcript,
+                    "toolCall": {"name": "run_command", "args": {}},
+                }
+            ),
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        # UTF-8 escaped octal title in pbtxt (e.g. "Cat\303\241logo")
+        with open(os.path.join(ann_dir, "conv-ann-oct.pbtxt"), "w", encoding="utf-8") as f:
+            f.write('title:"Cat\\303\\241logo Mesas Bremet Fusion" plan_execute:true')
+        r_oct = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps({"hookEventName": "PreToolUse", "conversationId": "conv-ann-oct", "toolCall": {"name": "read_file", "args": {}}}),
+        )
+        self.assertEqual(r_oct.returncode, 0, r_oct.stderr)
+
+        # 2. Claude Code custom-title overrides initial prompt
+        cc_transcript = os.path.join(self.fake_home, "cc_named.jsonl")
+        with open(cc_transcript, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "Help me refactor auth"}}) + "\n")
+            f.write(json.dumps({"type": "custom-title", "customTitle": "Refactor Auth", "sessionId": "cc-ann-1"}) + "\n")
+        r_cc = self._run_script(
+            "hook-handler.py",
+            ["claude", "PreToolUse"],
+            json.dumps({"hook_event_name": "PreToolUse", "session_id": "cc-ann-1", "transcript_path": cc_transcript, "tool_name": "Read"}),
+        )
+        self.assertEqual(r_cc.returncode, 0)
+
+        # 3. Copilot workspace.yaml: "New session" ignored -> initialPrompt used; real name overrides
+        cp_ws = os.path.join(self.fake_home, ".copilot", "session-state", "cp-ann-1", "workspace.yaml")
+        os.makedirs(os.path.dirname(cp_ws), exist_ok=True)
+        with open(cp_ws, "w", encoding="utf-8") as f:
+            f.write("id: cp-ann-1\nname: New session\n")
+        r_cp1 = self._run_script(
+            "hook-handler.py",
+            ["copilot", "sessionStart"],
+            json.dumps({"hookEventName": "sessionStart", "sessionId": "cp-ann-1", "initialPrompt": "Debug login flow"}),
+        )
+        self.assertEqual(r_cp1.returncode, 0)
+
+        state_path = os.path.join(self.fake_home, ".gemini", "agent-monitor", "state.json")
+        with open(state_path, "r", encoding="utf-8") as f:
+            st1 = json.load(f)
+        self.assertEqual(st1["sessions"]["copilot:cp-ann-1"]["conversationTitle"], "Debug login flow")
+
+        with open(cp_ws, "w", encoding="utf-8") as f:
+            f.write("id: cp-ann-1\nname: Fix Login Flow\n")
+        r_cp2 = self._run_script(
+            "hook-handler.py",
+            ["copilot", "preToolUse"],
+            json.dumps({"hookEventName": "preToolUse", "sessionId": "cp-ann-1", "toolName": "bash"}),
+        )
+        self.assertEqual(r_cp2.returncode, 0)
+
+        with open(state_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        self.assertEqual(state["sessions"]["antigravity:conv-ann-1"]["conversationTitle"], "Antigravity Agent Mac Widget")
+        self.assertEqual(state["sessions"]["antigravity:conv-ann-1"]["titleSource"], "annotation")
+        self.assertEqual(state["sessions"]["antigravity:conv-ann-oct"]["conversationTitle"], "Catálogo Mesas Bremet Fusion")
+        self.assertEqual(state["sessions"]["claude:cc-ann-1"]["conversationTitle"], "Refactor Auth")
+        self.assertEqual(state["sessions"]["claude:cc-ann-1"]["titleSource"], "annotation")
+        self.assertEqual(state["sessions"]["copilot:cp-ann-1"]["conversationTitle"], "Fix Login Flow")
+        self.assertEqual(state["sessions"]["copilot:cp-ann-1"]["titleSource"], "annotation")
+
     def test_official_svg_logos_match_swift_paths_1_to_1(self):
         with open(os.path.join(SOURCES_DIR, "ProviderLogo.swift"), "r", encoding="utf-8") as f:
             swift_src = f.read()

@@ -4,6 +4,12 @@ All notable changes to **Agent Monitor** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-11
+
+### Fixed
+- **Real sidebar conversation names instead of prompt snippets**:
+  - Updated `Scripts/hook-handler.py` and `Sources/StateStore.swift` to resolve each conversation's actual name from Antigravity's local `annotations/<id>.pbtxt` (`title`), Claude Code's trailing `custom-title` / `agent-name` / `summary` entries, and GitHub Copilot's `session-state/<id>/workspace.yaml` (`name`, ignoring placeholder `"New session"`), immediately upgrading any prompt-based fallback both in hooks and on popover open / `state.json` reload.
+
 ## [3.3.0] - 2026-12-11
 
 ### Changed

@@ -438,6 +438,7 @@ final class StateStore: ObservableObject {
         let current = Date()
         if visible {
             now = current
+            allSessions = enrichSessionTitles(allSessions)
             recomputeDerivedState(referenceDate: current)
         }
         rescheduleTickTimer()
@@ -468,6 +469,118 @@ final class StateStore: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func unescapePbtxtString(_ raw: String) -> String {
+        guard raw.contains("\\") else { return raw }
+        var bytes: [UInt8] = []
+        let scalars = Array(raw.unicodeScalars)
+        var i = 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s == "\\" && i + 1 < scalars.count {
+                let nxt = scalars[i + 1]
+                switch nxt {
+                case "n": bytes.append(10); i += 2; continue
+                case "r": bytes.append(13); i += 2; continue
+                case "t": bytes.append(9); i += 2; continue
+                case "\"": bytes.append(34); i += 2; continue
+                case "'": bytes.append(39); i += 2; continue
+                case "\\": bytes.append(92); i += 2; continue
+                default:
+                    if nxt.value >= 48 && nxt.value <= 55 {
+                        var oct = ""
+                        var j = i + 1
+                        while j < scalars.count && j < i + 4 && scalars[j].value >= 48 && scalars[j].value <= 55 {
+                            oct.unicodeScalars.append(scalars[j])
+                            j += 1
+                        }
+                        if let val = UInt8(oct, radix: 8) {
+                            bytes.append(val)
+                            i = j
+                            continue
+                        }
+                    }
+                }
+            }
+            bytes.append(contentsOf: String(s).utf8)
+            i += 1
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private func resolveLiveAnnotationTitle(for session: SessionState) -> String? {
+        let sid = session.sessionId
+        guard !sid.isEmpty, sid != "default", !sid.contains("/"), !sid.contains("\\"), !sid.contains("..") else {
+            return nil
+        }
+
+        let home = NSHomeDirectory()
+        switch session.provider {
+        case .antigravity:
+            let roots = [
+                "\(home)/.gemini/antigravity",
+                "\(home)/.gemini/antigravity-cli",
+                "\(home)/.gemini/antigravity-ide",
+            ]
+            for root in roots {
+                let pbtxtPath = "\(root)/annotations/\(sid).pbtxt"
+                guard FileManager.default.fileExists(atPath: pbtxtPath),
+                      let text = try? String(contentsOfFile: pbtxtPath, encoding: .utf8),
+                      let regex = try? NSRegularExpression(pattern: "(?:^|\\s)title\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\""),
+                      let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+                      let range = Range(match.range(at: 1), in: text)
+                else {
+                    continue
+                }
+                let decoded = unescapePbtxtString(String(text[range]))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decoded.isEmpty {
+                    return decoded
+                }
+            }
+        case .copilot:
+            let yamlPath = "\(home)/.copilot/session-state/\(sid)/workspace.yaml"
+            guard FileManager.default.fileExists(atPath: yamlPath),
+                  let text = try? String(contentsOfFile: yamlPath, encoding: .utf8)
+            else {
+                return nil
+            }
+            var found: [String: String] = [:]
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                for key in ["name", "title", "summary"] {
+                    let prefix = "\(key):"
+                    if line.hasPrefix(prefix) {
+                        var val = String(line.dropFirst(prefix.count))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        val = val.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !val.isEmpty && val.lowercased() != "new session" && found[key] == nil {
+                            found[key] = val
+                        }
+                    }
+                }
+            }
+            for key in ["name", "title", "summary"] {
+                if let hit = found[key] {
+                    return hit
+                }
+            }
+        case .codex, .claude:
+            break
+        }
+        return nil
+    }
+
+    private func enrichSessionTitles(_ sessions: [SessionState]) -> [SessionState] {
+        sessions.map { session in
+            guard let resolved = resolveLiveAnnotationTitle(for: session) else {
+                return session
+            }
+            var copy = session
+            copy.conversationTitle = resolved
+            return copy
+        }
+    }
+
     private func loadState(triggerTurnRefresh: Bool) {
         guard FileManager.default.fileExists(atPath: stateFilePath),
               let data = try? Data(contentsOf: URL(fileURLWithPath: stateFilePath)),
@@ -478,7 +591,7 @@ final class StateStore: ObservableObject {
             return
         }
 
-        let rawSessions = Array((decoded.sessions ?? [:]).values)
+        let rawSessions = enrichSessionTitles(Array((decoded.sessions ?? [:]).values))
         self.allSessions = rawSessions.sorted { lhs, rhs in
             if lhs.status.priority != rhs.status.priority {
                 return lhs.status.priority > rhs.status.priority
