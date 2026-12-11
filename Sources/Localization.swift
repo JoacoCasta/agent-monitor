@@ -138,6 +138,18 @@ struct L10n {
         )
     }
 
+    var untitledConversation: String {
+        tr(
+            en: "Conversation",
+            es: "Conversación",
+            pt: "Conversa",
+            fr: "Conversation",
+            de: "Konversation",
+            zh: "对话",
+            ja: "会話"
+        )
+    }
+
     // MARK: - Onboarding
 
     var chooseAgentsTitle: String {

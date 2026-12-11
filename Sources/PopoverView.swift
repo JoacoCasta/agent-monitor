@@ -750,12 +750,19 @@ private struct SessionRowView: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        let ws = session.workspace.isEmpty ? t.noWorkspace : session.workspace
+        let primaryTitle = session.displayTitle(fallback: t.untitledConversation)
+        let showWorkspaceTag = !session.trimmedConversationTitle.isEmpty && !session.workspace.isEmpty
+        let hasMetaLine = showWorkspaceTag || !session.shortModelName.isEmpty
         let detailText = t.sessionDetail(
             key: session.detailKey,
             arg: session.detailArg,
             fallback: session.detail
         )
+        let helpParts = [
+            primaryTitle,
+            showWorkspaceTag ? session.workspace : nil,
+            session.shortModelName.isEmpty ? nil : session.shortModelName,
+        ].compactMap { $0 }
 
         HStack(alignment: .top, spacing: 7) {
             Circle()
@@ -763,18 +770,34 @@ private struct SessionRowView: View {
                 .frame(width: 7, height: 7)
                 .padding(.top, 4)
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                HStack(spacing: 4) {
-                    Text(ws)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(primaryTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                    if !session.shortModelName.isEmpty {
-                        Text("· \(session.shortModelName)")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                if hasMetaLine {
+                    HStack(spacing: 4) {
+                        if showWorkspaceTag {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "folder")
+                                    .font(.system(size: 9))
+                                Text(session.workspace)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        if showWorkspaceTag && !session.shortModelName.isEmpty {
+                            Text("·")
+                        }
+
+                        if !session.shortModelName.isEmpty {
+                            Text(session.shortModelName)
+                                .lineLimit(1)
+                        }
                     }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
                 }
 
                 HStack(spacing: 4) {
@@ -788,6 +811,7 @@ private struct SessionRowView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+            .help(helpParts.joined(separator: " · "))
 
             Spacer(minLength: 4)
 

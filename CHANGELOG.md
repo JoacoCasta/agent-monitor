@@ -4,6 +4,14 @@ All notable changes to **Agent Monitor** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-11
+
+### Changed
+- **Conversation titles on agent session rows & notifications**:
+  - Agent session cards and waiting notifications now display each session's **conversation title** (fetched from Antigravity's official `ConversationService/GetConversation` API when available, or extracted cleanly from the conversation transcript / opening prompt across Antigravity, Codex, Claude Code, and GitHub Copilot) instead of showing `"No workspace"` when no folder is open.
+  - When a session also belongs to a workspace folder, the workspace folder and model name appear neatly on a compact subtitle line below the conversation title.
+  - Sessions without either a title or workspace fall back cleanly to `"Conversation · <shortId>"` / `"Conversación · <shortId>"`.
+
 ## [3.2.0] - 2026-11-26
 
 ### Added

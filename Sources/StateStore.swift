@@ -26,7 +26,7 @@ final class StateStore: ObservableObject {
         var bodyHeight: CGFloat = 20
         for provider in enabledProviders {
             let sessionCount = nonIdleSessions(for: provider).count
-            let sessionHeight = CGFloat(sessionCount) * 48
+            let sessionHeight = CGFloat(sessionCount) * 56
             if provider == .antigravity {
                 bodyHeight += (showAntigravity3PModels ? 250 : 152) + sessionHeight
             } else {
@@ -560,12 +560,12 @@ final class StateStore: ObservableObject {
                 let key = "\(session.id)|\(session.waitingReason)|\(Int(session.statusChangedAt))"
                 if !notifiedWaitingKeys.contains(key) {
                     notifiedWaitingKeys.insert(key)
-                    let ws = session.workspace.isEmpty ? t.noWorkspace : session.workspace
+                    let label = session.displayTitle(fallback: t.untitledConversation)
                     let detail = t.sessionDetail(key: session.detailKey, arg: session.detailArg, fallback: session.detail)
                     sendNotification(
                         identifier: "waiting-\(key)",
                         title: t.waitingNotificationTitle(provider: session.provider),
-                        body: "\(ws) · \(detail)",
+                        body: "\(label) · \(detail)",
                         provider: session.provider
                     )
                 }

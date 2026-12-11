@@ -1,9 +1,11 @@
 #!/usr/bin/python3
 import json
 import os
+import re
 import sys
 import tempfile
 import time
+import urllib.request
 
 if os.name == "nt":
     import msvcrt
@@ -14,6 +16,9 @@ MONITOR_DIR = os.path.expanduser("~/.gemini/agent-monitor")
 STATE_PATH = os.path.join(MONITOR_DIR, "state.json")
 LOCK_PATH = os.path.join(MONITOR_DIR, "state.lock")
 IDLE_PRUNE_SECONDS = 3600.0
+TITLE_MAX_LEN = 64
+API_TITLE_RETRY_SECONDS = 8.0
+API_TITLE_REFRESH_SECONDS = 120.0
 VALID_PROVIDERS = ("antigravity", "codex", "claude", "copilot")
 
 
@@ -152,6 +157,198 @@ def extract_tool_info(provider, payload):
     return name, args
 
 
+_SKIP_TITLE_PREFIXES = (
+    "<CONTEXT_SUMMARY>",
+    "<SYSTEM_MESSAGE>",
+    "[Message]",
+    "[Notice]",
+    "<local-command-",
+    "<command-name>",
+)
+
+
+def clean_conversation_title(raw_text, max_len=TITLE_MAX_LEN):
+    if not isinstance(raw_text, str):
+        return ""
+    text = re.sub(r"</?USER_REQUEST>", "", raw_text, flags=re.IGNORECASE).strip()
+    if not text:
+        return ""
+    for prefix in _SKIP_TITLE_PREFIXES:
+        if text.startswith(prefix):
+            return ""
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"^/[a-zA-Z0-9_-]+\s+(?=\S)", "", text).strip()
+    if not text:
+        return ""
+    if len(text) <= max_len:
+        return text
+    cut = text[: max_len - 1].rsplit(" ", 1)[0].strip()
+    if len(cut) < max(12, max_len // 2):
+        cut = text[: max_len - 1].strip()
+    return cut + "…"
+
+
+def fetch_antigravity_conversation_title(conversation_id):
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not addr or not token or conversation_id in ("", "default"):
+        return "", ""
+    url = "http://{}/product.v1.ConversationService/GetConversation".format(addr)
+    body = json.dumps({"conversationId": conversation_id}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": token,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=0.35) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if not isinstance(data, dict):
+            return "", ""
+        ann = data.get("annotations")
+        if isinstance(ann, dict):
+            cleaned = clean_conversation_title(ann.get("title"))
+            if cleaned:
+                return cleaned, "api"
+        st = data.get("state")
+        if isinstance(st, dict):
+            cleaned = clean_conversation_title(st.get("summary"))
+            if cleaned:
+                return cleaned, "prompt"
+    except Exception:
+        pass
+    return "", ""
+
+
+def _extract_text_content(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in (None, "text", "input_text"):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt)
+        return " ".join(parts)
+    return ""
+
+
+def extract_title_from_transcript(transcript_path):
+    if not isinstance(transcript_path, str):
+        return ""
+    path = os.path.expanduser(transcript_path.strip())
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        total_bytes = 0
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for idx, line in enumerate(f):
+                if idx >= 30 or total_bytes >= 32768:
+                    break
+                total_bytes += len(line)
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                raw_candidate = ""
+                obj_type = obj.get("type")
+                if obj_type == "USER_INPUT" and obj.get("source") in ("USER_EXPLICIT", None, ""):
+                    raw_candidate = obj.get("content") or ""
+                elif obj_type == "user" and not obj.get("isMeta"):
+                    msg = obj.get("message")
+                    if isinstance(msg, dict):
+                        raw_candidate = _extract_text_content(msg.get("content"))
+                    else:
+                        raw_candidate = _extract_text_content(obj.get("content"))
+                elif (
+                    obj_type == "event_msg"
+                    and isinstance(obj.get("payload"), dict)
+                    and obj["payload"].get("type") == "user_message"
+                ):
+                    raw_candidate = _extract_text_content(obj["payload"].get("message"))
+                elif obj.get("role") == "user":
+                    raw_candidate = _extract_text_content(obj.get("content"))
+                cleaned = clean_conversation_title(raw_candidate)
+                if cleaned:
+                    return cleaned
+    except Exception:
+        pass
+    return ""
+
+
+def extract_conversation_title(provider, raw_session_id, payload, existing, now):
+    prev_title = str(existing.get("conversationTitle") or "").strip()
+    prev_source = str(existing.get("titleSource") or "").strip()
+    try:
+        prev_checked = float(existing.get("titleCheckedAt") or 0)
+    except (TypeError, ValueError):
+        prev_checked = 0.0
+
+    for key in (
+        "conversationTitle",
+        "conversation_title",
+        "sessionTitle",
+        "session_title",
+        "threadName",
+        "thread_name",
+        "title",
+    ):
+        cleaned = clean_conversation_title(payload.get(key))
+        if cleaned:
+            return cleaned, "payload", prev_checked
+
+    checked_at = prev_checked
+    api_candidate = ("", "")
+    if (
+        provider == "antigravity"
+        and os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        and (
+            not prev_title
+            or (prev_source != "api" and now - prev_checked >= API_TITLE_RETRY_SECONDS)
+            or (prev_source == "api" and now - prev_checked >= API_TITLE_REFRESH_SECONDS)
+        )
+    ):
+        api_title, api_src = fetch_antigravity_conversation_title(raw_session_id)
+        checked_at = now
+        if api_src == "api" and api_title:
+            return api_title, "api", checked_at
+        if api_title:
+            api_candidate = (api_title, api_src)
+
+    if prev_title:
+        return prev_title, (prev_source or "prompt"), checked_at
+
+    transcript_title = extract_title_from_transcript(
+        payload.get("transcriptPath") or payload.get("transcript_path")
+    )
+    if transcript_title:
+        return transcript_title, "transcript", checked_at
+
+    for key in ("initialPrompt", "prompt", "user_prompt", "lastUserInput"):
+        cleaned = clean_conversation_title(payload.get(key))
+        if cleaned:
+            return cleaned, "prompt", checked_at
+
+    if api_candidate[0]:
+        return api_candidate[0], api_candidate[1], checked_at
+
+    return "", "", checked_at
+
+
 def update_state(provider, payload, event):
     if provider not in VALID_PROVIDERS:
         return
@@ -190,6 +387,9 @@ def update_state(provider, payload, event):
             prev_changed_at = existing.get("statusChangedAt", now)
             model_name = extract_model_name(payload, existing)
             workspace = extract_workspace(payload, existing)
+            conversation_title, title_source, title_checked_at = extract_conversation_title(
+                provider, raw_session_id, payload, existing, now
+            )
 
             status = prev_status
             detail = existing.get("detail", "Idle")
@@ -374,6 +574,9 @@ def update_state(provider, payload, event):
                     "pendingFeedback": pending_feedback,
                     "modelName": model_name,
                     "workspace": workspace,
+                    "conversationTitle": conversation_title,
+                    "titleSource": title_source,
+                    "titleCheckedAt": title_checked_at,
                     "updatedAt": now,
                     "statusChangedAt": status_changed_at,
                 }

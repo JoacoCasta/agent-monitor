@@ -28,6 +28,8 @@ class MacOSMonitorTests(unittest.TestCase):
         self.env["CODEX_HOME"] = os.path.join(self.fake_home, ".codex")
         self.env["COPILOT_HOME"] = os.path.join(self.fake_home, ".copilot")
         self.env["AGENT_MONITOR_PYTHON"] = sys.executable
+        self.env.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        self.env.pop("ANTIGRAVITY_CSRF_TOKEN", None)
 
     def tearDown(self):
         self.tmp_dir.cleanup()
@@ -299,6 +301,159 @@ class MacOSMonitorTests(unittest.TestCase):
         )
         self.assertEqual(b_same[0]["resetTime"], "")
         self.assertEqual(b_same[0]["resetInSeconds"], 0)
+
+    def test_conversation_title_extraction_and_preservation(self):
+        import http.server
+        import threading
+
+        # 1. Antigravity transcriptPath strips <USER_REQUEST> and leading /slash, preserved across follow-ups
+        ag_transcript = os.path.join(self.fake_home, "ag_transcript.jsonl")
+        with open(ag_transcript, "w", encoding="utf-8") as f:
+            f.write(
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "content": "<USER_REQUEST>\n/grill-me   Build menu bar monitor\n</USER_REQUEST>",
+                    }
+                )
+                + "\n"
+            )
+
+        r1 = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps(
+                {
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-title-1",
+                    "transcriptPath": ag_transcript,
+                    "lastUserInput": "listo",
+                    "toolCall": {"name": "read_file", "args": {}},
+                }
+            ),
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+
+        # Follow-up prompt "listo" without transcript match must NOT overwrite opening topic
+        r2 = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreInvocation"],
+            json.dumps(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": "conv-title-1",
+                    "lastUserInput": "listo",
+                }
+            ),
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        state_path = os.path.join(self.fake_home, ".gemini", "agent-monitor", "state.json")
+        with open(state_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        ag_sess = state["sessions"]["antigravity:conv-title-1"]
+        self.assertEqual(ag_sess["conversationTitle"], "Build menu bar monitor")
+        self.assertEqual(ag_sess["titleSource"], "transcript")
+
+        # 2. Antigravity ConversationService API upgrades title when annotations.title exists
+        class MockHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if (
+                    self.path == "/product.v1.ConversationService/GetConversation"
+                    and self.headers.get("x-antigravity-csrf-token") == "test-csrf"
+                ):
+                    body = json.dumps(
+                        {
+                            "id": "conv-title-1",
+                            "annotations": {"title": "Antigravity Agent Mac Widget"},
+                            "state": {"summary": "fallback summary"},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), MockHandler)
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            env_with_api = self.env.copy()
+            env_with_api["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:{}".format(server.server_port)
+            env_with_api["ANTIGRAVITY_CSRF_TOKEN"] = "test-csrf"
+            r_api = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS_DIR, "hook-handler.py"), "antigravity", "PreToolUse"],
+                input=json.dumps(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "conversationId": "conv-title-1",
+                        "toolCall": {"name": "run_command", "args": {}},
+                    }
+                ),
+                text=True,
+                capture_output=True,
+                env=env_with_api,
+                timeout=15,
+            )
+            self.assertEqual(r_api.returncode, 0, r_api.stderr)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        with open(state_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        ag_sess = state["sessions"]["antigravity:conv-title-1"]
+        self.assertEqual(ag_sess["conversationTitle"], "Antigravity Agent Mac Widget")
+        self.assertEqual(ag_sess["titleSource"], "api")
+
+        # 3. Claude Code transcript_path + Codex prompt + Copilot initialPrompt
+        cc_transcript = os.path.join(self.fake_home, "cc_transcript.jsonl")
+        with open(cc_transcript, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "queue-operation", "content": "ignored"}) + "\n")
+            f.write(
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {"role": "user", "content": [{"type": "text", "text": "Refactor SQLite cache"}]},
+                    }
+                )
+                + "\n"
+            )
+        r_cc = self._run_script(
+            "hook-handler.py",
+            ["claude", "PreToolUse"],
+            json.dumps({"hook_event_name": "PreToolUse", "session_id": "cc-t1", "transcript_path": cc_transcript, "tool_name": "Read"}),
+        )
+        self.assertEqual(r_cc.returncode, 0)
+
+        r_cx = self._run_script(
+            "hook-handler.py",
+            ["codex", "UserPromptSubmit"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "cx-t1", "prompt": "Fix macOS menu bar padding"}),
+        )
+        self.assertEqual(r_cx.returncode, 0)
+
+        r_cp = self._run_script(
+            "hook-handler.py",
+            ["copilot", "sessionStart"],
+            json.dumps({"hookEventName": "sessionStart", "sessionId": "cp-t1", "initialPrompt": "Add unit tests for parser"}),
+        )
+        self.assertEqual(r_cp.returncode, 0)
+
+        with open(state_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        self.assertEqual(state["sessions"]["claude:cc-t1"]["conversationTitle"], "Refactor SQLite cache")
+        self.assertEqual(state["sessions"]["codex:cx-t1"]["conversationTitle"], "Fix macOS menu bar padding")
+        self.assertEqual(state["sessions"]["copilot:cp-t1"]["conversationTitle"], "Add unit tests for parser")
 
     def test_official_svg_logos_match_swift_paths_1_to_1(self):
         with open(os.path.join(SOURCES_DIR, "ProviderLogo.swift"), "r", encoding="utf-8") as f:

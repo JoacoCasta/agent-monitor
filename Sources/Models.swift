@@ -101,8 +101,26 @@ struct SessionState: Codable, Identifiable, Equatable {
     var pendingFeedback: Bool
     var modelName: String
     var workspace: String
+    var conversationTitle: String?
     var updatedAt: TimeInterval
     var statusChangedAt: TimeInterval
+
+    var trimmedConversationTitle: String {
+        (conversationTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func displayTitle(fallback: String) -> String {
+        if !trimmedConversationTitle.isEmpty {
+            return trimmedConversationTitle
+        }
+        if !workspace.isEmpty {
+            return workspace
+        }
+        if !sessionId.isEmpty && sessionId != "default" {
+            return "\(fallback) · \(String(sessionId.prefix(6)))"
+        }
+        return fallback
+    }
 
     var shortModelName: String {
         guard !modelName.isEmpty else { return "" }
