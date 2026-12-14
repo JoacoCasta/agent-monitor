@@ -507,34 +507,71 @@ final class StateStore: ObservableObject {
         return String(decoding: bytes, as: UTF8.self)
     }
 
+    private func isValidSessionSegment(_ val: String) -> Bool {
+        !val.isEmpty && val != "default" && !val.contains("/") && !val.contains("\\") && !val.contains("..")
+    }
+
+    private func antigravityDataRoots() -> [String] {
+        let home = NSHomeDirectory()
+        return [
+            "\(home)/.gemini/antigravity",
+            "\(home)/.gemini/antigravity-cli",
+            "\(home)/.gemini/antigravity-ide",
+        ]
+    }
+
+    private func readPbtxtTitle(at pbtxtPath: String) -> String? {
+        guard FileManager.default.fileExists(atPath: pbtxtPath),
+              let text = try? String(contentsOfFile: pbtxtPath, encoding: .utf8),
+              let regex = try? NSRegularExpression(pattern: "(?:^|\\s)title\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\""),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let range = Range(match.range(at: 1), in: text)
+        else {
+            return nil
+        }
+        let decoded = unescapePbtxtString(String(text[range]))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return decoded.isEmpty ? nil : decoded
+    }
+
+    private func findSubagentDescriptor(in roots: [String], childId: String) -> (parentId: String, role: String)? {
+        guard isValidSessionSegment(childId) else { return nil }
+        let fm = FileManager.default
+        let fileName = "\(childId).json"
+        for root in roots {
+            let brainDir = "\(root)/brain"
+            guard let entries = try? fm.contentsOfDirectory(atPath: brainDir) else { continue }
+            for entry in entries {
+                let subPath = "\(brainDir)/\(entry)/.system_generated/subagents/\(fileName)"
+                guard fm.fileExists(atPath: subPath),
+                      let data = try? Data(contentsOf: URL(fileURLWithPath: subPath)),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else {
+                    continue
+                }
+                var role = ""
+                if let desc = obj["subagentDescriptor"] as? [String: Any] {
+                    role = ((desc["role"] as? String) ?? (desc["typeName"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return (entry, role)
+            }
+        }
+        return nil
+    }
+
     private func resolveLiveAnnotationTitle(for session: SessionState) -> String? {
         let sid = session.sessionId
-        guard !sid.isEmpty, sid != "default", !sid.contains("/"), !sid.contains("\\"), !sid.contains("..") else {
+        guard isValidSessionSegment(sid) else {
             return nil
         }
 
         let home = NSHomeDirectory()
         switch session.provider {
         case .antigravity:
-            let roots = [
-                "\(home)/.gemini/antigravity",
-                "\(home)/.gemini/antigravity-cli",
-                "\(home)/.gemini/antigravity-ide",
-            ]
-            for root in roots {
-                let pbtxtPath = "\(root)/annotations/\(sid).pbtxt"
-                guard FileManager.default.fileExists(atPath: pbtxtPath),
-                      let text = try? String(contentsOfFile: pbtxtPath, encoding: .utf8),
-                      let regex = try? NSRegularExpression(pattern: "(?:^|\\s)title\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\""),
-                      let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
-                      let range = Range(match.range(at: 1), in: text)
-                else {
-                    continue
-                }
-                let decoded = unescapePbtxtString(String(text[range]))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !decoded.isEmpty {
-                    return decoded
+            for root in antigravityDataRoots() {
+                if let title = readPbtxtTitle(at: "\(root)/annotations/\(sid).pbtxt") {
+                    return title
                 }
             }
         case .copilot:
@@ -570,14 +607,94 @@ final class StateStore: ObservableObject {
         return nil
     }
 
+    private func resolveLiveAntigravityParent(for session: SessionState) -> (parentId: String, role: String, title: String)? {
+        let sid = session.sessionId
+        guard session.provider == .antigravity, isValidSessionSegment(sid) else { return nil }
+        let roots = antigravityDataRoots()
+
+        if let cachedParent = session.parentSessionId, isValidSessionSegment(cachedParent) {
+            for root in roots {
+                if let title = readPbtxtTitle(at: "\(root)/annotations/\(cachedParent).pbtxt") {
+                    return (cachedParent, session.trimmedSubagentRole, title)
+                }
+            }
+        }
+
+        if let direct = findSubagentDescriptor(in: roots, childId: sid) {
+            var rootParent = direct.parentId
+            var visited: Set<String> = [sid, direct.parentId]
+            for _ in 0..<4 {
+                if let upper = findSubagentDescriptor(in: roots, childId: rootParent),
+                   !visited.contains(upper.parentId) {
+                    visited.insert(upper.parentId)
+                    rootParent = upper.parentId
+                } else {
+                    break
+                }
+            }
+            for root in roots {
+                if let title = readPbtxtTitle(at: "\(root)/annotations/\(rootParent).pbtxt") {
+                    return (rootParent, direct.role, title)
+                }
+            }
+            return (rootParent, direct.role, "")
+        }
+
+        let fm = FileManager.default
+        let escapedSid = NSRegularExpression.escapedPattern(for: sid)
+        let sideRegex = try? NSRegularExpression(
+            pattern: "side_question_titles\\s*:\\s*\\{\\s*key\\s*:\\s*\"\(escapedSid)\"\\s+value\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*\\}"
+        )
+        for root in roots {
+            let annDir = "\(root)/annotations"
+            guard let files = try? fm.contentsOfDirectory(atPath: annDir) else { continue }
+            for file in files where file.hasSuffix(".pbtxt") {
+                let fullPath = "\(annDir)/\(file)"
+                guard let text = try? String(contentsOfFile: fullPath, encoding: .utf8),
+                      text.contains(sid),
+                      let sideMatch = sideRegex?.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+                      let sideRange = Range(sideMatch.range(at: 1), in: text)
+                else {
+                    continue
+                }
+                let pId = String(file.dropLast(6))
+                let sideTitle = unescapePbtxtString(String(text[sideRange]))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let parentTitle = readPbtxtTitle(at: fullPath) ?? ""
+                if !parentTitle.isEmpty {
+                    let role = sideTitle != parentTitle ? sideTitle : ""
+                    return (pId, role, parentTitle)
+                }
+                if !sideTitle.isEmpty {
+                    return (pId, "", sideTitle)
+                }
+            }
+        }
+        return nil
+    }
+
     private func enrichSessionTitles(_ sessions: [SessionState]) -> [SessionState] {
         sessions.map { session in
-            guard let resolved = resolveLiveAnnotationTitle(for: session) else {
-                return session
+            if let resolved = resolveLiveAnnotationTitle(for: session) {
+                var copy = session
+                copy.conversationTitle = resolved
+                return copy
             }
-            var copy = session
-            copy.conversationTitle = resolved
-            return copy
+            if session.provider == .antigravity,
+               let parentInfo = resolveLiveAntigravityParent(for: session) {
+                var copy = session
+                if !parentInfo.title.isEmpty {
+                    copy.conversationTitle = parentInfo.title
+                }
+                if !parentInfo.parentId.isEmpty {
+                    copy.parentSessionId = parentInfo.parentId
+                }
+                if !parentInfo.role.isEmpty {
+                    copy.subagentRole = parentInfo.role
+                }
+                return copy
+            }
+            return session
         }
     }
 
@@ -674,11 +791,13 @@ final class StateStore: ObservableObject {
                 if !notifiedWaitingKeys.contains(key) {
                     notifiedWaitingKeys.insert(key)
                     let label = session.displayTitle(fallback: t.untitledConversation)
+                    let subRole = session.trimmedSubagentRole
+                    let fullLabel = (!subRole.isEmpty && subRole != label) ? "\(label) (\(subRole))" : label
                     let detail = t.sessionDetail(key: session.detailKey, arg: session.detailArg, fallback: session.detail)
                     sendNotification(
                         identifier: "waiting-\(key)",
                         title: t.waitingNotificationTitle(provider: session.provider),
-                        body: "\(label) · \(detail)",
+                        body: "\(fullLabel) · \(detail)",
                         provider: session.provider
                     )
                 }

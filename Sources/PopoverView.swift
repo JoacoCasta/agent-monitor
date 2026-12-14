@@ -751,8 +751,10 @@ private struct SessionRowView: View {
 
     var body: some View {
         let primaryTitle = session.displayTitle(fallback: t.untitledConversation)
+        let subRole = session.trimmedSubagentRole
+        let showSubRole = !subRole.isEmpty && subRole != primaryTitle
         let showWorkspaceTag = !session.trimmedConversationTitle.isEmpty && !session.workspace.isEmpty
-        let hasMetaLine = showWorkspaceTag || !session.shortModelName.isEmpty
+        let hasMetaLine = showSubRole || showWorkspaceTag || !session.shortModelName.isEmpty
         let detailText = t.sessionDetail(
             key: session.detailKey,
             arg: session.detailArg,
@@ -760,6 +762,7 @@ private struct SessionRowView: View {
         )
         let helpParts = [
             primaryTitle,
+            showSubRole ? subRole : nil,
             showWorkspaceTag ? session.workspace : nil,
             session.shortModelName.isEmpty ? nil : session.shortModelName,
         ].compactMap { $0 }
@@ -778,6 +781,20 @@ private struct SessionRowView: View {
 
                 if hasMetaLine {
                     HStack(spacing: 4) {
+                        if showSubRole {
+                            HStack(spacing: 2.5) {
+                                Image(systemName: "arrow.turn.down.right")
+                                    .font(.system(size: 8.5))
+                                Text(subRole)
+                                    .fontWeight(.medium)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        if showSubRole && (showWorkspaceTag || !session.shortModelName.isEmpty) {
+                            Text("·")
+                        }
+
                         if showWorkspaceTag {
                             HStack(spacing: 2.5) {
                                 Image(systemName: "folder")

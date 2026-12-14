@@ -102,11 +102,17 @@ struct SessionState: Codable, Identifiable, Equatable {
     var modelName: String
     var workspace: String
     var conversationTitle: String?
+    var parentSessionId: String?
+    var subagentRole: String?
     var updatedAt: TimeInterval
     var statusChangedAt: TimeInterval
 
     var trimmedConversationTitle: String {
         (conversationTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var trimmedSubagentRole: String {
+        (subagentRole ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func displayTitle(fallback: String) -> String {
@@ -115,6 +121,9 @@ struct SessionState: Codable, Identifiable, Equatable {
         }
         if !workspace.isEmpty {
             return workspace
+        }
+        if !trimmedSubagentRole.isEmpty {
+            return trimmedSubagentRole
         }
         if !sessionId.isEmpty && sessionId != "default" {
             return "\(fallback) · \(String(sessionId.prefix(6)))"

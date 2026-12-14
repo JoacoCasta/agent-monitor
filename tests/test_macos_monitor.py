@@ -553,6 +553,95 @@ class MacOSMonitorTests(unittest.TestCase):
         self.assertEqual(state["sessions"]["copilot:cp-ann-1"]["conversationTitle"], "Fix Login Flow")
         self.assertEqual(state["sessions"]["copilot:cp-ann-1"]["titleSource"], "annotation")
 
+    def test_antigravity_subagent_and_side_question_resolution(self):
+        ag_root = os.path.join(self.fake_home, ".gemini", "antigravity")
+        ann_dir = os.path.join(ag_root, "annotations")
+        os.makedirs(ann_dir, exist_ok=True)
+        parent_pbtxt = os.path.join(ann_dir, "parent-conv-1.pbtxt")
+        with open(parent_pbtxt, "w", encoding="utf-8") as f:
+            f.write(
+                'title:"Preparaci\\303\\263n Para Programaci\\303\\263n 3" '
+                'side_question_titles:{key:"side-q-1" value:"Duda Sobre \\303\\201rboles"} '
+                "plan_execute:true"
+            )
+
+        sub1_dir = os.path.join(ag_root, "brain", "parent-conv-1", ".system_generated", "subagents")
+        os.makedirs(sub1_dir, exist_ok=True)
+        with open(os.path.join(sub1_dir, "sub-1.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "conversationId": "sub-1",
+                    "subagentDescriptor": {"typeName": "browser", "role": "Course Info Browser"},
+                },
+                f,
+            )
+
+        sub2_dir = os.path.join(ag_root, "brain", "sub-1", ".system_generated", "subagents")
+        os.makedirs(sub2_dir, exist_ok=True)
+        with open(os.path.join(sub2_dir, "sub-2.json"), "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "conversationId": "sub-2",
+                    "subagentDescriptor": {"typeName": "worker", "role": "Swarm Worker (verifier)"},
+                },
+                f,
+            )
+
+        r1 = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps({"hookEventName": "PreToolUse", "conversationId": "sub-1", "toolCall": {"name": "browser_step"}}),
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+
+        r2 = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps({"hookEventName": "PreToolUse", "conversationId": "sub-2", "toolCall": {"name": "read_file"}}),
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+
+        r3 = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps({"hookEventName": "PreToolUse", "conversationId": "side-q-1", "toolCall": {"name": "grep_search"}}),
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+
+        state_path = os.path.join(self.fake_home, ".gemini", "agent-monitor", "state.json")
+        with open(state_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+
+        s1 = state["sessions"]["antigravity:sub-1"]
+        self.assertEqual(s1["conversationTitle"], "Preparación Para Programación 3")
+        self.assertEqual(s1["subagentRole"], "Course Info Browser")
+        self.assertEqual(s1["parentSessionId"], "parent-conv-1")
+        self.assertEqual(s1["titleSource"], "subagent")
+
+        s2 = state["sessions"]["antigravity:sub-2"]
+        self.assertEqual(s2["conversationTitle"], "Preparación Para Programación 3")
+        self.assertEqual(s2["subagentRole"], "Swarm Worker (verifier)")
+        self.assertEqual(s2["parentSessionId"], "parent-conv-1")
+
+        sq = state["sessions"]["antigravity:side-q-1"]
+        self.assertEqual(sq["conversationTitle"], "Preparación Para Programación 3")
+        self.assertEqual(sq["subagentRole"], "Duda Sobre Árboles")
+        self.assertEqual(sq["parentSessionId"], "parent-conv-1")
+
+        # Parent rename picked up via O(1) cached parentSessionId
+        with open(parent_pbtxt, "w", encoding="utf-8") as f:
+            f.write('title:"Programaci\\303\\263n 3 - Final" plan_execute:true')
+        r1_rename = self._run_script(
+            "hook-handler.py",
+            ["antigravity", "PreToolUse"],
+            json.dumps({"hookEventName": "PreToolUse", "conversationId": "sub-1", "toolCall": {"name": "run_command"}}),
+        )
+        self.assertEqual(r1_rename.returncode, 0, r1_rename.stderr)
+        with open(state_path, "r", encoding="utf-8") as f:
+            state2 = json.load(f)
+        self.assertEqual(state2["sessions"]["antigravity:sub-1"]["conversationTitle"], "Programación 3 - Final")
+        self.assertEqual(state2["sessions"]["antigravity:sub-1"]["subagentRole"], "Course Info Browser")
+
     def test_official_svg_logos_match_swift_paths_1_to_1(self):
         with open(os.path.join(SOURCES_DIR, "ProviderLogo.swift"), "r", encoding="utf-8") as f:
             swift_src = f.read()

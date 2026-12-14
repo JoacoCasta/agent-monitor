@@ -316,17 +316,18 @@ def _unescape_pbtxt_string(raw):
     return buf.decode("utf-8", errors="replace")
 
 
-def read_antigravity_annotation_title(conversation_id, payload=None):
-    if (
-        not isinstance(conversation_id, str)
-        or not conversation_id
-        or conversation_id == "default"
-        or "/" in conversation_id
-        or "\\" in conversation_id
-        or ".." in conversation_id
-    ):
-        return ""
+def _is_valid_session_segment(val):
+    return (
+        isinstance(val, str)
+        and bool(val)
+        and val != "default"
+        and "/" not in val
+        and "\\" not in val
+        and ".." not in val
+    )
 
+
+def _antigravity_app_data_roots(payload=None):
     candidates = []
     if isinstance(payload, dict):
         for pkey in ("artifactDirectoryPath", "transcriptPath", "transcript_path"):
@@ -349,22 +350,144 @@ def read_antigravity_annotation_title(conversation_id, payload=None):
         root = os.path.expanduser(os.path.join("~/.gemini", suffix))
         if root not in candidates:
             candidates.append(root)
+    return candidates
 
-    for root in candidates:
+
+def _read_pbtxt_title_at(pbtxt_path):
+    if not os.path.isfile(pbtxt_path):
+        return ""
+    try:
+        with open(pbtxt_path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read(4096)
+        m = re.search(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"', content)
+        if m:
+            return clean_conversation_title(_unescape_pbtxt_string(m.group(1)))
+    except Exception:
+        pass
+    return ""
+
+
+def read_antigravity_annotation_title(conversation_id, payload=None):
+    if not _is_valid_session_segment(conversation_id):
+        return ""
+    for root in _antigravity_app_data_roots(payload):
         pbtxt = os.path.join(root, "annotations", "{}.pbtxt".format(conversation_id))
-        if not os.path.isfile(pbtxt):
+        cleaned = _read_pbtxt_title_at(pbtxt)
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def _find_subagent_descriptor(roots, child_id):
+    if not _is_valid_session_segment(child_id):
+        return "", ""
+    filename = "{}.json".format(child_id)
+    for root in roots:
+        brain_dir = os.path.join(root, "brain")
+        if not os.path.isdir(brain_dir):
             continue
         try:
-            with open(pbtxt, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read(4096)
-            m = re.search(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"', content)
-            if m:
-                cleaned = clean_conversation_title(_unescape_pbtxt_string(m.group(1)))
-                if cleaned:
-                    return cleaned
+            with os.scandir(brain_dir) as it:
+                for entry in it:
+                    if not entry.is_dir():
+                        continue
+                    sub_path = os.path.join(entry.path, ".system_generated", "subagents", filename)
+                    if not os.path.isfile(sub_path):
+                        continue
+                    try:
+                        with open(sub_path, "r", encoding="utf-8", errors="ignore") as sf:
+                            data = json.load(sf)
+                    except Exception:
+                        data = {}
+                    role = ""
+                    if isinstance(data, dict):
+                        desc = data.get("subagentDescriptor")
+                        if isinstance(desc, dict):
+                            role = clean_conversation_title(
+                                desc.get("role") or desc.get("typeName") or "",
+                                max_len=40,
+                            )
+                    return entry.name, role
         except Exception:
             pass
-    return ""
+    return "", ""
+
+
+def resolve_antigravity_parent_context(conversation_id, payload=None, cached_parent_id="", cached_role=""):
+    if not _is_valid_session_segment(conversation_id):
+        return "", "", ""
+    roots = _antigravity_app_data_roots(payload)
+
+    if _is_valid_session_segment(cached_parent_id):
+        for root in roots:
+            title = _read_pbtxt_title_at(
+                os.path.join(root, "annotations", "{}.pbtxt".format(cached_parent_id))
+            )
+            if title:
+                return cached_parent_id, cached_role, title
+
+    parent_id, role = _find_subagent_descriptor(roots, conversation_id)
+    if parent_id:
+        root_parent = parent_id
+        visited = {conversation_id, parent_id}
+        for _ in range(4):
+            gp_id, _ = _find_subagent_descriptor(roots, root_parent)
+            if not gp_id or gp_id in visited:
+                break
+            visited.add(gp_id)
+            root_parent = gp_id
+
+        parent_title = ""
+        for root in roots:
+            parent_title = _read_pbtxt_title_at(
+                os.path.join(root, "annotations", "{}.pbtxt".format(root_parent))
+            )
+            if parent_title:
+                break
+        if not parent_title:
+            for root in roots:
+                tr_path = os.path.join(root, "brain", root_parent, ".system_generated", "logs", "transcript.jsonl")
+                parent_title = extract_title_from_transcript(tr_path)
+                if parent_title:
+                    break
+        return root_parent, role, parent_title
+
+    side_pat = re.compile(
+        r'side_question_titles\s*:\s*\{\s*key\s*:\s*"'
+        + re.escape(conversation_id)
+        + r'"\s+value\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}'
+    )
+    for root in roots:
+        ann_dir = os.path.join(root, "annotations")
+        if not os.path.isdir(ann_dir):
+            continue
+        try:
+            with os.scandir(ann_dir) as it:
+                for entry in it:
+                    if not entry.is_file() or not entry.name.endswith(".pbtxt"):
+                        continue
+                    try:
+                        with open(entry.path, "r", encoding="utf-8", errors="ignore") as f:
+                            content = f.read(8192)
+                    except Exception:
+                        continue
+                    if conversation_id not in content:
+                        continue
+                    sm = side_pat.search(content)
+                    if not sm:
+                        continue
+                    p_id = entry.name[:-6]
+                    tm = re.search(r'(?:^|\s)title\s*:\s*"((?:[^"\\]|\\.)*)"', content)
+                    p_title = clean_conversation_title(_unescape_pbtxt_string(tm.group(1))) if tm else ""
+                    s_title = clean_conversation_title(_unescape_pbtxt_string(sm.group(1)), max_len=40)
+                    if p_title:
+                        return p_id, (s_title if s_title != p_title else ""), p_title
+                    if s_title:
+                        return p_id, "", s_title
+        except Exception:
+            pass
+
+    return "", "", ""
 
 
 def read_copilot_session_title(session_id):
@@ -446,6 +569,8 @@ def extract_claude_named_title(transcript_path):
 def extract_conversation_title(provider, raw_session_id, payload, existing, now):
     prev_title = str(existing.get("conversationTitle") or "").strip()
     prev_source = str(existing.get("titleSource") or "").strip()
+    prev_parent = str(existing.get("parentSessionId") or "").strip()
+    prev_role = str(existing.get("subagentRole") or "").strip()
     try:
         prev_checked = float(existing.get("titleCheckedAt") or 0)
     except (TypeError, ValueError):
@@ -462,22 +587,37 @@ def extract_conversation_title(provider, raw_session_id, payload, existing, now)
     ):
         cleaned = clean_conversation_title(payload.get(key))
         if cleaned:
-            return cleaned, "payload", prev_checked
+            return cleaned, "payload", prev_checked, prev_parent, prev_role
+
+    resolved_parent = prev_parent
+    resolved_role = prev_role
 
     if provider == "antigravity":
         ann_title = read_antigravity_annotation_title(raw_session_id, payload)
         if ann_title:
-            return ann_title, "annotation", prev_checked
+            return ann_title, "annotation", prev_checked, "", ""
+        parent_id, sub_role, parent_title = resolve_antigravity_parent_context(
+            raw_session_id,
+            payload,
+            cached_parent_id=prev_parent,
+            cached_role=prev_role,
+        )
+        if parent_id:
+            resolved_parent = parent_id
+        if sub_role:
+            resolved_role = sub_role
+        if parent_title:
+            return parent_title, "subagent", prev_checked, resolved_parent, resolved_role
     elif provider == "copilot":
         cp_title = read_copilot_session_title(raw_session_id)
         if cp_title:
-            return cp_title, "annotation", prev_checked
+            return cp_title, "annotation", prev_checked, "", ""
     elif provider == "claude":
         cc_title = extract_claude_named_title(
             payload.get("transcript_path") or payload.get("transcriptPath")
         )
         if cc_title:
-            return cc_title, "annotation", prev_checked
+            return cc_title, "annotation", prev_checked, "", ""
 
     checked_at = prev_checked
     api_candidate = ("", "")
@@ -494,28 +634,28 @@ def extract_conversation_title(provider, raw_session_id, payload, existing, now)
         api_title, api_src = fetch_antigravity_conversation_title(raw_session_id)
         checked_at = now
         if api_src == "api" and api_title:
-            return api_title, "api", checked_at
+            return api_title, "api", checked_at, resolved_parent, resolved_role
         if api_title:
             api_candidate = (api_title, api_src)
 
     if prev_title:
-        return prev_title, (prev_source or "prompt"), checked_at
+        return prev_title, (prev_source or "prompt"), checked_at, resolved_parent, resolved_role
 
     transcript_title = extract_title_from_transcript(
         payload.get("transcriptPath") or payload.get("transcript_path")
     )
     if transcript_title:
-        return transcript_title, "transcript", checked_at
+        return transcript_title, "transcript", checked_at, resolved_parent, resolved_role
 
     for key in ("initialPrompt", "prompt", "user_prompt", "lastUserInput"):
         cleaned = clean_conversation_title(payload.get(key))
         if cleaned:
-            return cleaned, "prompt", checked_at
+            return cleaned, "prompt", checked_at, resolved_parent, resolved_role
 
     if api_candidate[0]:
-        return api_candidate[0], api_candidate[1], checked_at
+        return api_candidate[0], api_candidate[1], checked_at, resolved_parent, resolved_role
 
-    return "", "", checked_at
+    return "", "", checked_at, resolved_parent, resolved_role
 
 
 def update_state(provider, payload, event):
@@ -556,7 +696,13 @@ def update_state(provider, payload, event):
             prev_changed_at = existing.get("statusChangedAt", now)
             model_name = extract_model_name(payload, existing)
             workspace = extract_workspace(payload, existing)
-            conversation_title, title_source, title_checked_at = extract_conversation_title(
+            (
+                conversation_title,
+                title_source,
+                title_checked_at,
+                parent_session_id,
+                subagent_role,
+            ) = extract_conversation_title(
                 provider, raw_session_id, payload, existing, now
             )
 
@@ -746,6 +892,8 @@ def update_state(provider, payload, event):
                     "conversationTitle": conversation_title,
                     "titleSource": title_source,
                     "titleCheckedAt": title_checked_at,
+                    "parentSessionId": parent_session_id,
+                    "subagentRole": subagent_role,
                     "updatedAt": now,
                     "statusChangedAt": status_changed_at,
                 }
